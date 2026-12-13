@@ -21,6 +21,9 @@ class FakeCapturer(ScreenCapturer):
         self.result = result
         self.calls = 0
 
+    def uses_portal(self):
+        return False  # flujo genérico (X11); el portal se prueba en test_portal_auth.py
+
     def start(self):
         self.calls += 1
         if isinstance(self.result, QImage):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QRectF, QSize, Qt, QTimer
+from PyQt6.QtCore import QElapsedTimer, QRectF, QSettings, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QImage, QKeySequence, QPainter, QPaintEvent, QPen
 from PyQt6.QtWidgets import (
     QApplication,
@@ -22,12 +22,18 @@ from PyQt6.QtWidgets import (
 
 from imagetacker import icons, theme
 from imagetacker.canvas import ImageCanvas
-from imagetacker.capture import ScreenCapturer
+from imagetacker.capture import DENIED_MESSAGE, ScreenCapturer
 from imagetacker.overlay import SelectionOverlay
 
 HIDE_DELAY_MS = 300  # >= 250 ms para que la ventana no salga en la captura
 START_SIZE = QSize(360, 240)
 COPIED_MESSAGE = "Copiado al portapapeles"
+AUTHORIZE_MESSAGE = "Autoriza las capturas en el diálogo de GNOME"
+HINT_TEXT = "Ctrl+N · nueva captura"
+AUTHORIZED_KEY = "portal/authorized"
+NEED_FOCUS_MESSAGE = "GNOME necesita tu permiso: pulsa Capturar y elige Permitir"
+FOCUS_TIMEOUT_MS = 2000  # espera máxima a que la ventana esté expuesta y activa
+FOCUS_POLL_MS = 50
 
 PALETTE = [
     ("Rojo", "#e53935"),
@@ -42,7 +48,7 @@ PALETTE = [
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, capturer: ScreenCapturer | None = None) -> None:
+    def __init__(self, capturer: ScreenCapturer | None = None, settings: QSettings | None = None) -> None:
         super().__init__()
         self.setObjectName("mainWindow")
         self.setWindowTitle("imageTacker")
@@ -54,7 +60,15 @@ class MainWindow(QMainWindow):
         self._capturer = capturer or ScreenCapturer(self)
         self._capturer.captured.connect(self._on_captured)
         self._capturer.failed.connect(self._on_capture_failed)
+        self._capturer.authorized.connect(self._on_authorized)
+        self._settings = settings if settings is not None else QSettings("imagetacker", "imagetacker")
         self._overlay: SelectionOverlay | None = None
+        self._phase = "idle"  # idle | authorizing | capturing
+        self._retried = False
+        self._focus_timer = QTimer(self)
+        self._focus_timer.setInterval(FOCUS_POLL_MS)
+        self._focus_timer.timeout.connect(self._check_focus_for_authorization)
+        self._focus_clock = QElapsedTimer()
 
         self.canvas = ImageCanvas()
         self.canvas.changed.connect(self._update_actions)
@@ -92,7 +106,7 @@ class MainWindow(QMainWindow):
         self.capture_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.capture_button.clicked.connect(self.start_capture)
 
-        self.hint_label = QLabel("Ctrl+N · nueva captura")
+        self.hint_label = QLabel(HINT_TEXT)
         self.hint_label.setObjectName("hint")
 
         lay.addStretch(1)
@@ -261,13 +275,87 @@ class MainWindow(QMainWindow):
         self.size_label.setText("" if img.isNull() else f"{img.width()} × {img.height()} px")
 
     # --- captura -----------------------------------------------------------
+    # El primer Screenshot no interactivo de una app_id en GNOME requiere un diálogo
+    # de acceso que sólo se muestra si la app tiene el foco: se pide con la ventana
+    # visible y activa, se recuerda en QSettings y luego se captura con ella oculta.
+    @property
+    def portal_authorized(self) -> bool:
+        return self._settings.value(AUTHORIZED_KEY, False, type=bool)
+
+    def _set_portal_authorized(self, value: bool) -> None:
+        if value:
+            self._settings.setValue(AUTHORIZED_KEY, True)
+        else:
+            self._settings.remove(AUTHORIZED_KEY)
+        self._settings.sync()
+
     def start_capture(self) -> None:
-        if self._capturer.busy or self._overlay is not None:
+        """Acción del usuario (botón Capturar / Nueva captura)."""
+        if self._capturer.busy or self._overlay is not None or self._phase != "idle":
             return
+        self._retried = False
+        self._begin_capture()
+
+    def _begin_capture(self) -> None:
+        if self._capturer.uses_portal() and not self.portal_authorized:
+            self._request_authorization()
+        else:
+            self._hide_and_capture()
+
+    def _request_authorization(self) -> None:
+        """Muestra la ventana y espera (sin bloquear) a que esté expuesta y activa.
+
+        GNOME sólo muestra el diálogo de acceso a la app enfocada y puede negar el
+        foco a una ventana que reaparece; por eso no se llama al portal hasta
+        comprobarlo (el primer sondeo también deja pintar AUTHORIZE_MESSAGE).
+        """
+        self._phase = "authorizing"
+        self._reappear()
+        self._show_info(AUTHORIZE_MESSAGE)
+        self._focus_clock.start()
+        self._focus_timer.start()
+
+    def window_ready_for_portal(self) -> bool:
+        handle = self.windowHandle()
+        return handle is not None and handle.isExposed() and self.isActiveWindow()
+
+    def _check_focus_for_authorization(self) -> None:
+        if self._phase != "authorizing":
+            self._focus_timer.stop()
+            return
+        if self.window_ready_for_portal():
+            self._focus_timer.stop()
+            self._capturer.authorize()
+        elif self._focus_clock.elapsed() >= FOCUS_TIMEOUT_MS:
+            # sin foco: no llamar al portal; el próximo clic del usuario da el foco
+            self._focus_timer.stop()
+            self._phase = "idle"
+            self._set_portal_authorized(False)
+            self._show_info(NEED_FOCUS_MESSAGE)
+
+    def _on_authorized(self) -> None:
+        self._set_portal_authorized(True)
+        self._clear_info()
+        self._hide_and_capture()
+
+    def _hide_and_capture(self) -> None:
+        self._phase = "capturing"
         self.hide()
         QTimer.singleShot(HIDE_DELAY_MS, self._capturer.start)
 
+    def _show_info(self, text: str) -> None:
+        if self.in_editor:
+            self.statusBar().showMessage(text)
+        else:
+            self.hint_label.setText(text)
+
+    def _clear_info(self) -> None:
+        self.hint_label.setText(HINT_TEXT)
+        if self.statusBar().currentMessage() == AUTHORIZE_MESSAGE:
+            self.statusBar().clearMessage()
+
     def _on_captured(self, image: QImage) -> None:
+        self._phase = "idle"
         self._overlay = SelectionOverlay(image)
         self._overlay.selected.connect(self._on_region_selected)
         self._overlay.cancelled.connect(self._on_selection_cancelled)
@@ -284,6 +372,23 @@ class MainWindow(QMainWindow):
         self._reappear()
 
     def _on_capture_failed(self, message: str) -> None:
+        phase, self._phase = self._phase, "idle"
+        self._clear_info()
+        code = getattr(self._capturer, "last_code", None)
+        if code is not None and code != 0 and self._capturer.uses_portal():
+            if code == 1:
+                # denegado por el usuario: sin reintento automático
+                self._set_portal_authorized(False)
+                message = DENIED_MESSAGE
+            elif phase == "capturing" and not self._retried:
+                # el permiso pudo revocarse: reautorizar y reintentar UNA vez
+                self._set_portal_authorized(False)
+                self._retried = True
+                self._begin_capture()
+                return
+            else:
+                self._set_portal_authorized(False)
+                message = f"El portal no pudo capturar la pantalla (código {code})."
         self._reappear()
         QMessageBox.warning(self, "imageTacker", message)
 
@@ -293,6 +398,7 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event) -> None:
+        self._focus_timer.stop()
         if self._overlay is not None:
             overlay, self._overlay = self._overlay, None
             overlay.blockSignals(True)  # no reaparecer: la app está terminando

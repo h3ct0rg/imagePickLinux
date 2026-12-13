@@ -7,6 +7,7 @@ Toda captura termina emitiendo exactamente una vez `captured(QImage)` o `failed(
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 
@@ -19,6 +20,11 @@ PORTAL_PATH = "/org/freedesktop/portal/desktop"
 SCREENSHOT_IFACE = "org.freedesktop.portal.Screenshot"
 REQUEST_IFACE = "org.freedesktop.portal.Request"
 PORTAL_TIMEOUT_MS = 15000
+# la llamada de autorización espera a que el usuario conteste el diálogo de GNOME
+AUTHORIZE_TIMEOUT_MS = 60000
+DENIED_MESSAGE = "Permiso de captura denegado. Vuelve a pulsar Capturar y elige Permitir"
+
+_log = logging.getLogger(__name__)
 
 
 def is_wayland(env=None, platform: str | None = None) -> bool:
@@ -67,10 +73,41 @@ def load_image_from_uri(uri: str) -> QImage:
     return image
 
 
+def delete_authorization_artifact(uri: str | None) -> bool:
+    """Borra únicamente el archivo exacto devuelto por la llamada de autorización.
+
+    Es un artefacto propio (la captura que GNOME guarda al conceder el permiso). Sólo
+    se borra si el URI es local y apunta a un archivo regular; nunca otros archivos.
+    """
+    if not uri:
+        return False
+    url = QUrl(uri)
+    if not url.isLocalFile():
+        return False
+    path = url.toLocalFile()
+    if not path or not os.path.isfile(path) or os.path.islink(path):
+        return False
+    try:
+        os.remove(path)
+    except OSError as exc:
+        _log.warning("No se pudo borrar la captura de autorización %s: %s", path, exc)
+        return False
+    return True
+
+
 class ScreenCapturer(QObject):
+    """Captura el escritorio.
+
+    `start()` captura; `authorize()` hace la llamada al portal que dispara el diálogo
+    de permiso de GNOME (requiere la ventana visible y con foco) y emite `authorized`.
+    Tras cada fallo, `last_code` contiene el código de Response del portal (o None si
+    el error no vino del portal: timeout, D-Bus, X11...).
+    """
+
     service = PORTAL_SERVICE
 
     captured = pyqtSignal(QImage)
+    authorized = pyqtSignal()
     failed = pyqtSignal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -81,14 +118,33 @@ class ScreenCapturer(QObject):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
         self._busy = False
+        self._authorizing = False
+        self.last_code: int | None = None
 
     @property
     def busy(self) -> bool:
         return self._busy
 
+    def uses_portal(self) -> bool:
+        return is_wayland()
+
+    def authorize(self) -> None:
+        """Llamada de autorización al portal (sólo tiene sentido en Wayland)."""
+        if self._busy:
+            return
+        self._authorizing = True
+        self.last_code = None
+        self._busy = True
+        try:
+            self._start_portal()
+        except Exception as exc:  # nunca colgar: todo error se reporta
+            self._finish_error(f"Error inesperado al autorizar las capturas: {exc}")
+
     def start(self) -> None:
         if self._busy:
             return
+        self._authorizing = False
+        self.last_code = None
         self._busy = True
         try:
             if is_wayland():
@@ -123,7 +179,7 @@ class ScreenCapturer(QObject):
 
         msg = QDBusMessage.createMethodCall(PORTAL_SERVICE, PORTAL_PATH, SCREENSHOT_IFACE, "Screenshot")
         msg.setArguments(["", {"handle_token": token, "interactive": False}])
-        self._timer.start(PORTAL_TIMEOUT_MS)
+        self._timer.start(AUTHORIZE_TIMEOUT_MS if self._authorizing else PORTAL_TIMEOUT_MS)
         reply = bus.call(msg, QDBus.CallMode.Block, 5000)
         if not self._busy:  # p.ej. la respuesta llegó durante la llamada
             return
@@ -161,13 +217,19 @@ class ScreenCapturer(QObject):
             code = int(_to_python(args[0])) if args else 2
         except (TypeError, ValueError):
             code = 2
+        self.last_code = code
         if code == 1:
-            self._finish_error("Captura cancelada.")
+            self._finish_error(DENIED_MESSAGE)
             return
         if code != 0:
             self._finish_error(f"El portal no pudo capturar la pantalla (código {code}).")
             return
         uri = extract_uri(args[1] if len(args) > 1 else None)
+        if self._authorizing:
+            delete_authorization_artifact(uri)
+            self._cleanup()
+            self.authorized.emit()
+            return
         if not uri:
             self._finish_error("El portal no devolvió la ubicación de la captura.")
             return
@@ -186,6 +248,7 @@ class ScreenCapturer(QObject):
         self._timer.stop()
         self._unsubscribe_all()
         self._busy = False
+        self._authorizing = False
 
     def _finish_ok(self, image: QImage) -> None:
         self._cleanup()
